@@ -289,3 +289,105 @@ def test_profile_writer_formats(tmp_path, export_type, ext):
     assert writer.written == 1
     assert (tmp_path / f"profilo_0001{ext}").exists()
     assert not (tmp_path / f"profilo_0002{ext}").exists()
+
+
+# ----------------------------------------------------------------------------- georeferenziazione (v22.1)
+def _export_dxf_sections(tmp_path, with_metadata=True):
+    """Esporta 6 sezioni DXF con ProfileWriter come fa l'estrazione."""
+    profiles = E.compute_profile_positions(_sinuous_trajectory(), 10.0, 20.0)
+    options = dict(export_type="Dati Geometrici (DXF)", route_fields={"nome_strada": "SS16 Città", "km_iniziale": "10",
+                   "km_finale": "12"}, thickness=0.5, crs_label="EPSG:32632", timestamp="2026-11-25 10:00:00")
+    with E.ProfileWriter(str(tmp_path), options, 20.0, profiles, 6) as writer:
+        for idx in range(6):
+            writer.write(idx, np.column_stack((np.linspace(-9, 9, 50), np.full(50, 100.0), np.zeros(50))))
+    if not with_metadata:
+        for idx in range(6):
+            path = tmp_path / f"profilo_{idx + 1:04d}.dxf"
+            lines = path.read_text().split("\n")
+            start = lines.index("SECTION") - 1
+            path.write_text("\n".join(lines[start:]))
+    return profiles
+
+
+def test_dxf_metadata_roundtrip(tmp_path):
+    profiles = _export_dxf_sections(tmp_path)
+    path = tmp_path / "profilo_0003.dxf"
+    meta = E.read_section_metadata(str(path))
+    assert meta["profilo"] == "3" and meta["crs"] == "EPSG:32632" and meta["strada"] == "SS16 Città"
+    geom = E.section_geometry_from_metadata(meta)
+    assert np.allclose(geom["origin"][:2], profiles[2]["origin"][:2])
+    assert np.allclose(geom["normal"], profiles[2]["normal_2d"])
+    assert np.isclose(geom["chainage"], profiles[2]["chainage"])
+    assert E.fast_read_point_dxf(str(path)).shape == (50, 2)  # i commenti non disturbano la lettura
+    ezdxf = pytest.importorskip("ezdxf")
+    from ezdxf import recover
+    doc, auditor = recover.readfile(str(path))
+    assert not auditor.errors and len(doc.modelspace().query("POINT")) == 50
+    assert ezdxf.readfile(str(path)).modelspace().query("POINT")
+
+
+def test_critical_point_coordinates_from_metadata(tmp_path):
+    profiles = _export_dxf_sections(tmp_path)
+    result = {"file": "profilo_0002.dxf", "vehicle": (4.5, 0.0, 2.0, 104.5),
+              "section_meta": E.read_section_metadata(str(tmp_path / "profilo_0002.dxf"))}
+    E.apply_section_geometry(result, E.section_geometry_from_metadata(result["section_meta"]))
+    expected = profiles[1]["origin"][:2] + profiles[1]["normal_2d"] * 2.0
+    assert np.allclose((result["critical_map_x"], result["critical_map_y"]), expected)
+    assert result["coord_source"] == "metadati DXF" and result["profile_index"] == 1
+
+
+def test_coordinate_report_v22_and_v20(tmp_path):
+    profiles = E.compute_profile_positions(_sinuous_trajectory(), 10.0, 20.0)[:8]
+    rows = [{'profilo': i + 1, 'origine_x': p['origin'][0], 'origine_y': p['origin'][1], 'origine_z': p['origin'][2],
+             'punti': 10, 'progressiva_m': p['chainage'], 'azimut_gradi': p['azimuth_deg'],
+             'inizio_x': p['start_point_2d'][0], 'inizio_y': p['start_point_2d'][1],
+             'fine_x': p['end_point_2d'][0], 'fine_y': p['end_point_2d'][1],
+             'longitudine_wgs84': np.nan, 'latitudine_wgs84': np.nan, 'crs': 'EPSG:32632'}
+            for i, p in enumerate(profiles)]
+    options = dict(report_delimiter=';', report_format='.txt', route_fields={}, route_reference='')
+    E.ProfileExtractorApp._write_coordinate_report(options, rows, str(tmp_path))
+    geoms, _ = E.read_coordinate_report(str(tmp_path))
+    assert np.allclose(geoms[4]["normal"], profiles[3]["normal_2d"]) and geoms[4]["crs"] == "EPSG:32632"
+    # formato v20: solo origini, separatore ';' e virgola decimale -> normale dalle sezioni adiacenti
+    old = tmp_path / "v20"
+    old.mkdir()
+    _pd = pytest.importorskip("pandas")
+    _pd.DataFrame([{k: r[k] for k in ('profilo', 'origine_x', 'origine_y', 'origine_z', 'punti')} for r in rows]).to_csv(
+        old / "report_coordinate.txt", sep=';', decimal=',', index=False)
+    geoms, _ = E.read_coordinate_report(str(old))
+    assert set(geoms) == set(range(1, 9))
+    assert np.allclose(geoms[4]["normal"], profiles[3]["normal_2d"], atol=0.02)
+
+
+def test_csv_rows_and_kml_nodes_carry_coordinates_and_metadata(tmp_path):
+    _export_dxf_sections(tmp_path)
+    result = {"file": "profilo_0002.dxf", "vehicle": (4.5, 0.3, 2.0, 104.5), "status": "OK",
+              "obstacle_class": "OSTACOLO PERSISTENTE", "filter_reason": "Continuità", "persistent": True,
+              "section_meta": E.read_section_metadata(str(tmp_path / "profilo_0002.dxf"))}
+    E.apply_section_geometry(result, E.section_geometry_from_metadata(result["section_meta"]))
+    ctx = {"route": {"nome_strada": "", "km_iniziale": "", "km_finale": ""}, "crs_text": ""}
+    row = E.clearance_csv_rows([result], ctx)[0]
+    assert list(row) == [c[0] for c in E.CLEARANCE_COLUMNS]
+    for column in ("coordinata_x_asse", "coordinata_y_asse", "progressiva_m", "x_inizio_sezione",
+                   "y_fine_sezione", "x_ostacolo_critico_mappa", "azimut_asse_gradi"):
+        assert np.isfinite(row[column]), column
+    assert row["crs_asse"] == "EPSG:32632" and row["nome_strada"] == "SS16 Città"
+    assert row["fonte_coordinate"] == "metadati DXF" and row["indice_profilo"] == 2
+    nodes = [{"result": result, "row": 1, "height": 4.5, "lon": 9.0, "lat": 45.0, "x": 0.0, "y": 0.0,
+              "crit_lon": 9.00001, "crit_lat": 45.0},
+             {"result": {"file": "profilo_0003.dxf", "vehicle": (np.inf, 0, np.nan, np.nan), "status": "LIBERO"},
+              "row": 2, "height": np.inf, "lon": 9.0001, "lat": 45.0, "x": 10.0, "y": 0.0,
+              "crit_lon": np.nan, "crit_lat": np.nan}]
+    xml, _runs = E.build_clearance_kml(nodes, "Prova", ctx, [("Strada", "SS16 Città")])
+    ns = {"k": "http://www.opengis.net/kml/2.2"}
+    root = ET.fromstring(xml)
+    folder = [f for f in root.iter("{http://www.opengis.net/kml/2.2}Folder")
+              if f.find("k:name", ns).text == "Nodi critici"][0]
+    placemarks = folder.findall("k:Placemark", ns)
+    assert len(placemarks) == 1 and placemarks[0].find("k:name", ns).text == "4.50 m"
+    data = {d.get("name"): d.find("k:value", ns).text for d in placemarks[0].iter("{http://www.opengis.net/kml/2.2}Data")}
+    assert data["altezza_transitabile_m"] == "4.500"
+    assert data["classe_ostacolo"] == "OSTACOLO PERSISTENTE" and data["fascia_altezza"] == "4,50 - 5,00 m"
+    assert data["nome_strada"] == "SS16 Città" and data["crs_asse"] == "EPSG:32632"
+    assert "coordinata_x_asse" in data and "x_ostacolo_critico_mappa" in data and "progressiva_m" in data
+    assert "Altezza libera critica: 4.500 m" in xml

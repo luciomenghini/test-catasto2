@@ -5,6 +5,44 @@ La v22 riorganizza il programma in due livelli. Il primo contiene i **motori di 
 ![Estrazione sezioni](docs/v22_estrazione.png)
 ![Altezze libere](docs/v22_altezze.png)
 
+## Novità della v22.1: coordinate nel riepilogo CSV e metadati nel KML
+
+**Problema risolto.** Fino alla v22.0 il riepilogo CSV delle altezze libere prendeva le coordinate solo dalle sezioni ancora in memoria. Calcolando le altezze in una sessione successiva, o su una cartella di DXF, le colonne delle coordinate restavano vuote e il KML non si poteva generare.
+
+**Come funziona ora.** Ogni DXF di sezione contiene in testa i propri metadati, come commenti DXF (codice 999) che i programmi CAD ignorano: profilo, progressiva, origine X/Y/Z, azimut, estremi della sezione, larghezza e spessore, punti, CRS, strada, km e data di estrazione. Il calcolo delle altezze ricava le coordinate da tre fonti, in quest'ordine:
+
+1. i metadati del DXF (sezioni estratte con la v22.1);
+2. il file `report_coordinate` presente nella cartella dei DXF, anche nel formato v20/v21: la direzione della sezione viene ricavata dalle sezioni adiacenti;
+3. le sezioni calcolate nella sessione in corso, con lo stesso numero di profilo.
+
+**Riepilogo CSV.** Contiene le coordinate del profilo per ogni sezione, raggruppate subito dopo il file:
+
+- progressiva;
+- X/Y/quota dell'asse, longitudine e latitudine WGS84, CRS;
+- azimut ed estremi della sezione;
+- fonte delle coordinate.
+
+Le coordinate dell'ostacolo critico (X/Y e WGS84, quota del piano sotto l'ostacolo) seguono la quota dell'ostacolo. In fondo sono aggiunti larghezza, spessore e punti della sezione e la data di estrazione.
+
+**KML, cartella «Nodi critici».** Ogni nodo riporta come etichetta l'altezza libera critica. Contiene inoltre fascia di altezza, classe dell'ostacolo e tutti i metadati presenti, in due forme:
+
+- una tabella nel fumetto di Google Earth;
+- attributi `ExtendedData`, letti come campi da QGIS e dagli altri GIS.
+
+Il documento KML riporta strada, km, CRS, numero di nodi critici, altezza minima e data di generazione.
+
+**Altro:**
+
+- Il report coordinate dell'estrazione ora include longitudine e latitudine WGS84 e il CRS.
+- Il CSV di ogni profilo include le coordinate di mappa di ogni punto, proiettato sulla traccia della sezione.
+
+**Verifiche.**
+
+- Sessione nuova, senza dati in memoria: coordinate presenti in tutte le 62 righe e 46 metadati per ogni nodo critico (10/10 controlli superati).
+- Cartella in stile v20: coordinate dell'asse identiche, punto critico entro 1,3 cm.
+- Test automatici: 26 superati.
+- Scenario completo dell'interfaccia: 33/33.
+
 ## Motori
 
 | Motore | v21 | v22 | Note |
@@ -85,7 +123,7 @@ Impostazioni e registro errori si trovano in `~/.estrattore_profili/`.
 ## Verifiche eseguite
 
 - **Motori**: confronto diretto con la v21 sugli stessi dati. Profili, estrazione RAM e Low RAM (anche con riproiezione 32633→32632), altezze libere, asse da LAS e lettura DXF danno risultati identici.
-- **Test automatici**: `tests/test_motori_v22.py`, 22 test superati in circa 4 secondi, su Python 3.12 e 3.13 anche senza Tkinter. Comando: `python -m pytest -q tests`.
+- **Test automatici**: `tests/test_motori_v22.py`, 26 test superati in circa 4 secondi, su Python 3.12 e 3.13 anche senza Tkinter. Comando: `python -m pytest -q tests`.
 - **Interfaccia reale** (Tk sotto Xvfb), scenario completo di 33 controlli, tutti superati. Lo scenario copre:
   - CSV con virgola decimale ed esclusione della classe 7;
   - anteprima e navigazione;

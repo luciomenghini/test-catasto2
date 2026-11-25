@@ -14,7 +14,7 @@ I motori non dipendono da Tkinter: girano in processi separati per sfruttare tut
 i core della CPU e si possono verificare con test automatici senza interfaccia.
 """
 APP_NAME = "Estrattore di Profili da Nuvole di Punti"
-APP_VERSION = "22.0"
+APP_VERSION = "22.1"
 
 import os
 import sys
@@ -35,7 +35,8 @@ import multiprocessing
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, wait, FIRST_COMPLETED
 from concurrent.futures.process import BrokenProcessPool
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
+from urllib.parse import quote, unquote
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -301,10 +302,34 @@ def read_section_dxf(path):
 _DXF_R12_HEADER = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n"
 
 
-def write_point_dxf(filepath, data, block_size=20000):
+DXF_META_MARKER = "ESTRATTORE_PROFILI_METADATI"
+
+
+def _meta_text(value):
+    """Valore di metadato su una riga ASCII (caratteri speciali codificati come %XX)."""
+    if isinstance(value, (float, np.floating)):
+        return repr(float(value)) if np.isfinite(value) else ""
+    if isinstance(value, (np.integer,)):
+        value = int(value)
+    return quote(str(value), safe=" -_.,:;/()+[]'#&@!*$|")
+
+
+def write_point_dxf(filepath, data, block_size=20000, metadata=None):
     """DXF ASCII R12 (AC1009) con entita POINT sul layer SEZIONE.
-    R12 ammette questa struttura minima ed e letto da qualunque CAD."""
-    header = (
+    R12 ammette questa struttura minima ed e letto da qualunque CAD.
+
+    metadata: dati della sezione (profilo, progressiva, coordinate, CRS, ...) scritti come
+    commenti DXF (codice 999) in testa al file: i CAD li ignorano, questo programma li usa
+    per georeferenziare la sezione anche in sessioni successive."""
+    comments = ""
+    if metadata:
+        lines = [f"999\n{DXF_META_MARKER}\n"]
+        for key, value in metadata.items():
+            text = _meta_text(value)
+            if text != "":
+                lines.append(f"999\n{key}={text}\n")
+        comments = "".join(lines)
+    header = comments + (
         _DXF_R12_HEADER +
         "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n"
         "0\nLAYER\n2\nSEZIONE\n70\n0\n62\n7\n6\nCONTINUOUS\n"
@@ -319,6 +344,186 @@ def write_point_dxf(filepath, data, block_size=20000):
             # Formattazione '%' in un'unica operazione per blocco.
             stream.write((record * len(block)) % tuple(block.ravel().tolist()))
         stream.write("0\nENDSEC\n0\nEOF\n")
+
+
+def read_section_metadata(path, limit=16384):
+    """Legge i metadati della sezione dai commenti 999 in testa al DXF (dizionario vuoto se assenti)."""
+    try:
+        with open(path, 'rb') as stream:
+            head = stream.read(limit)
+    except OSError:
+        return {}
+    lines = head.replace(b'\r', b'').split(b'\n')
+    meta, inside = {}, False
+    for code, value in zip(lines[0::2], lines[1::2]):
+        if code.strip() != b'999':
+            break  # i metadati stanno solo all'inizio del file
+        text = value.decode('ascii', 'replace').strip()
+        if text == DXF_META_MARKER:
+            inside = True
+        elif inside and '=' in text:
+            key, raw = text.split('=', 1)
+            meta[key.strip()] = unquote(raw.strip())
+    return meta
+
+
+def _meta_number(meta, key):
+    try:
+        value = float(meta[key])
+    except (KeyError, TypeError, ValueError):
+        return np.nan
+    return value if math.isfinite(value) else np.nan
+
+
+def section_geometry_from_metadata(meta):
+    """Geometria della sezione dai metadati DXF, oppure None se mancano le coordinate."""
+    if not meta:
+        return None
+    ox, oy = _meta_number(meta, 'origine_x'), _meta_number(meta, 'origine_y')
+    if not (np.isfinite(ox) and np.isfinite(oy)):
+        return None
+    number = _meta_number(meta, 'profilo')
+    geom = {'source': 'metadati DXF', 'profile_number': int(number) if np.isfinite(number) else None,
+            'origin': (ox, oy, _meta_number(meta, 'origine_z')), 'chainage': _meta_number(meta, 'progressiva_m'),
+            'azimuth_deg': _meta_number(meta, 'azimut_gradi'),
+            'normal': (_meta_number(meta, 'normale_x'), _meta_number(meta, 'normale_y')),
+            'start': (_meta_number(meta, 'inizio_x'), _meta_number(meta, 'inizio_y')),
+            'end': (_meta_number(meta, 'fine_x'), _meta_number(meta, 'fine_y')),
+            'crs': meta.get('crs', ''), 'width': _meta_number(meta, 'larghezza_sezione_m'),
+            'thickness': _meta_number(meta, 'spessore_sezione_m'), 'points': _meta_number(meta, 'punti'),
+            'date': meta.get('data', ''), 'route': {'nome_strada': meta.get('strada', ''),
+                                                    'km_iniziale': meta.get('km_iniziale', ''),
+                                                    'km_finale': meta.get('km_finale', '')}}
+    _complete_geometry(geom)
+    return geom
+
+
+def _complete_geometry(geom):
+    """Ricava normale/azimut dagli estremi della sezione (o viceversa) quando mancano."""
+    normal = np.asarray(geom.get('normal', (np.nan, np.nan)), dtype=float)
+    start = np.asarray(geom.get('start', (np.nan, np.nan)), dtype=float)
+    end = np.asarray(geom.get('end', (np.nan, np.nan)), dtype=float)
+    if not np.all(np.isfinite(normal)) and np.all(np.isfinite(start)) and np.all(np.isfinite(end)):
+        span = end - start
+        length = float(np.hypot(*span))
+        if length > 0:
+            normal = span / length
+    if not np.all(np.isfinite(normal)) and np.isfinite(geom.get('azimuth_deg', np.nan)):
+        a = math.radians(geom['azimuth_deg'])
+        normal = np.array([-math.cos(a), math.sin(a)])  # tangente (sin a, cos a) ruotata di 90°
+    if np.all(np.isfinite(normal)) and not np.isfinite(geom.get('azimuth_deg', np.nan)):
+        tangent = np.array([normal[1], -normal[0]])
+        geom['azimuth_deg'] = float(np.degrees(np.arctan2(tangent[0], tangent[1])) % 360.0)
+    geom['normal'] = tuple(float(v) for v in normal)
+    return geom
+
+
+def section_geometry_from_profile(profile, number, crs_text=""):
+    """Geometria della sezione da un profilo calcolato in questa sessione."""
+    origin = np.asarray(profile['origin'], dtype=float)
+    return {'source': 'sezioni in memoria', 'profile_number': int(number),
+            'origin': (float(origin[0]), float(origin[1]), float(origin[2]) if len(origin) > 2 else np.nan),
+            'chainage': float(profile.get('chainage', np.nan)), 'azimuth_deg': float(profile.get('azimuth_deg', np.nan)),
+            'normal': tuple(float(v) for v in profile['normal_2d']),
+            'start': tuple(float(v) for v in profile['start_point_2d']),
+            'end': tuple(float(v) for v in profile['end_point_2d']), 'crs': crs_text}
+
+
+def profile_number_from_filename(filename):
+    """Numero di profilo dall'ultimo gruppo di cifre del nome (profilo_0023.dxf -> 23)."""
+    stem = os.path.splitext(os.path.basename(str(filename)))[0]
+    match = re.search(r"(\d+)(?!.*\d)", stem)
+    return int(match.group(1)) if match else None
+
+
+def read_coordinate_report(folder):
+    """Legge il report coordinate dell'estrazione (formati v20-v22) presente nella cartella.
+    Restituisce ({numero_profilo: geometria}, percorso). Senza estremi della sezione la
+    direzione viene ricavata dalle origini delle sezioni adiacenti."""
+    pd = _pd()
+    try:
+        candidates = [c for c in glob.glob(os.path.join(glob.escape(folder), "*report_coordinate*"))
+                      if c.lower().endswith(('.txt', '.csv'))]
+    except OSError:
+        return {}, None
+    candidates.sort(key=os.path.getmtime, reverse=True)
+    for path in candidates:
+        frame = None
+        for sep, dec in ((';', ','), ('\t', ','), (',', '.')):
+            try:
+                df = pd.read_csv(path, sep=sep, decimal=dec)
+            except Exception:
+                continue
+            if {'profilo', 'origine_x', 'origine_y'}.issubset(df.columns) and \
+                    pd.api.types.is_numeric_dtype(df['origine_x']) and pd.api.types.is_numeric_dtype(df['origine_y']):
+                frame = df
+                break
+        if frame is None or frame.empty:
+            continue
+
+        def column(name):
+            if name in frame.columns and pd.api.types.is_numeric_dtype(frame[name]):
+                return frame[name].to_numpy(dtype=float)
+            return np.full(len(frame), np.nan)
+        numbers = pd.to_numeric(frame['profilo'], errors='coerce').to_numpy()
+        ox, oy, oz = column('origine_x'), column('origine_y'), column('origine_z')
+        chain, azim = column('progressiva_m'), column('azimut_gradi')
+        sx, sy, ex, ey = column('inizio_x'), column('inizio_y'), column('fine_x'), column('fine_y')
+        crs_values = frame['crs'].astype(str).tolist() if 'crs' in frame.columns else [''] * len(frame)
+        valid = np.flatnonzero(np.isfinite(numbers) & np.isfinite(ox) & np.isfinite(oy))
+        order = valid[np.argsort(numbers[valid], kind='stable')]
+        geoms = {}
+        for position, row in enumerate(order):
+            crs_text = crs_values[row] if crs_values[row].lower() not in ('nan', 'none') else ''
+            geom = {'source': 'report coordinate', 'profile_number': int(numbers[row]),
+                    'origin': (ox[row], oy[row], oz[row]), 'chainage': chain[row], 'azimuth_deg': azim[row],
+                    'normal': (np.nan, np.nan), 'start': (sx[row], sy[row]), 'end': (ex[row], ey[row]),
+                    'crs': crs_text}
+            if not (np.isfinite(sx[row]) and np.isfinite(ex[row])) and not np.isfinite(azim[row]) and len(order) > 1:
+                prev_row = order[max(position - 1, 0)]
+                next_row = order[min(position + 1, len(order) - 1)]
+                direction = np.array([ox[next_row] - ox[prev_row], oy[next_row] - oy[prev_row]])
+                length = float(np.hypot(*direction))
+                if length > 0:
+                    tangent = direction / length
+                    geom['normal'] = (-tangent[1], tangent[0])
+            geoms[int(numbers[row])] = _complete_geometry(geom)
+        if geoms:
+            return geoms, path
+    return {}, None
+
+
+def apply_section_geometry(result, geom):
+    """Copia nel risultato le coordinate della sezione e del punto critico."""
+    origin = geom['origin']
+    if geom.get('profile_number') is not None:
+        result['profile_index'] = int(geom['profile_number']) - 1
+    result['map_x'], result['map_y'], result['map_z'] = (float(origin[0]), float(origin[1]), float(origin[2]))
+    result['chainage'] = float(geom.get('chainage', np.nan))
+    result['azimuth_deg'] = float(geom.get('azimuth_deg', np.nan))
+    start, end = geom.get('start', (np.nan, np.nan)), geom.get('end', (np.nan, np.nan))
+    result['section_start_x'], result['section_start_y'] = float(start[0]), float(start[1])
+    result['section_end_x'], result['section_end_y'] = float(end[0]), float(end[1])
+    result['coord_source'] = geom.get('source', '')
+    route = geom.get('route') or {}
+    if any(str(v).strip() for v in route.values()):
+        result['section_route'] = dict(route)
+    if geom.get('crs'):
+        result['crs_text'] = geom['crs']
+    for key, target in (('width', 'section_width'), ('thickness', 'section_thickness'),
+                        ('points', 'section_points'), ('date', 'extraction_date')):
+        value = geom.get(key)
+        if value is not None and value == value and value != '':
+            result[target] = value
+    normal = np.asarray(geom.get('normal', (np.nan, np.nan)), dtype=float)
+    vehicle = result.get('vehicle')
+    cx = float(vehicle[2]) if vehicle and np.isfinite(vehicle[2]) else np.nan
+    if np.isfinite(cx) and np.all(np.isfinite(normal)):
+        result['critical_map_x'] = float(origin[0] + normal[0] * cx)
+        result['critical_map_y'] = float(origin[1] + normal[1] * cx)
+    else:
+        result.pop('critical_map_x', None)
+        result.pop('critical_map_y', None)
 
 
 def _dxf_safe_text(text):
@@ -533,9 +738,15 @@ def write_profile_las(filepath, data):
     las.write(filepath)
 
 
-def write_profile_csv(filepath, data):
-    _pd().DataFrame(data, columns=['x_trasversale_m', 'quota_m', 'intensita']).to_csv(
-        filepath, index=False, sep=';', decimal=',')
+def write_profile_csv(filepath, data, profile=None):
+    """CSV del profilo: ascissa trasversale, quota, intensita e, se nota la sezione, le
+    coordinate di mappa di ogni punto proiettato sulla traccia della sezione."""
+    frame = _pd().DataFrame(data[:, :3], columns=['x_trasversale_m', 'quota_m', 'intensita'])
+    if profile is not None:
+        origin, normal = profile['origin'], profile['normal_2d']
+        frame['x_mappa'] = origin[0] + normal[0] * data[:, 0]
+        frame['y_mappa'] = origin[1] + normal[1] * data[:, 0]
+    frame.to_csv(filepath, index=False, sep=';', decimal=',')
 
 
 # --- 2.3 Geometria delle sezioni --------------------------------------------------
@@ -931,15 +1142,36 @@ class ProfileWriter:
             parts.insert(0, self.options['route_reference'])
         return "  ·  ".join(parts)
 
+    def _dxf_metadata(self, idx, count):
+        profile = self.profiles[idx]
+        origin, normal = profile['origin'], profile['normal_2d']
+        start, end = profile['start_point_2d'], profile['end_point_2d']
+        route = self.options.get('route_fields', {})
+        return OrderedDict([
+            ('software', f"{APP_NAME} v{APP_VERSION}"),
+            ('data', self.options.get('timestamp') or time.strftime('%Y-%m-%d %H:%M:%S')),
+            ('profilo', idx + 1), ('progressiva_m', float(profile.get('chainage', np.nan))),
+            ('origine_x', float(origin[0])), ('origine_y', float(origin[1])),
+            ('origine_z', float(origin[2]) if len(origin) > 2 else np.nan),
+            ('azimut_gradi', float(profile.get('azimuth_deg', np.nan))),
+            ('normale_x', float(normal[0])), ('normale_y', float(normal[1])),
+            ('inizio_x', float(start[0])), ('inizio_y', float(start[1])),
+            ('fine_x', float(end[0])), ('fine_y', float(end[1])),
+            ('larghezza_sezione_m', float(self.width)),
+            ('spessore_sezione_m', float(self.options.get('thickness', np.nan))),
+            ('punti', int(count)), ('crs', self.options.get('crs_label', '')),
+            ('strada', route.get('nome_strada', '')), ('km_iniziale', route.get('km_iniziale', '')),
+            ('km_finale', route.get('km_finale', ''))])
+
     def write(self, idx, data):
         if data is None or len(data) == 0:
             return
         export_type = self.options['export_type']
         base = os.path.join(self.output_dir, f"profilo_{idx + 1:04d}")
         if export_type == 'Dati Geometrici (DXF)':
-            write_point_dxf(base + '.dxf', data)
+            write_point_dxf(base + '.dxf', data, metadata=self._dxf_metadata(idx, len(data)))
         elif export_type == 'Dati Geometrici (CSV)':
-            write_profile_csv(base + '.csv', data)
+            write_profile_csv(base + '.csv', data, self.profiles[idx])
         elif export_type == 'Dati Geometrici (LAS)':
             write_profile_las(base + '.las', data)
         elif export_type == 'Immagine':
@@ -1296,7 +1528,9 @@ def analyze_clearance_points(pts, p, filename=""):
 
 
 def analyze_clearance_dxf(path, p):
-    return analyze_clearance_points(read_section_dxf(path), p, os.path.basename(path))
+    result = analyze_clearance_points(read_section_dxf(path), p, os.path.basename(path))
+    result["section_meta"] = read_section_metadata(path)
+    return result
 
 
 def classify_clearance_candidate(result, p):
@@ -1532,13 +1766,164 @@ def kml_color_for_height(height):
     return "ffffa000"
 
 
-def build_clearance_kml(nodes, title):
-    """KML del tracciato a gradiente di altezza + cartella dei punti critici.
+# Colonne del riepilogo altezze libere: un'unica definizione per CSV, KML e ricaricamento.
+# (colonna CSV, etichetta leggibile, chiave nel risultato, tipo)
+CLEARANCE_COLUMNS = [
+    ("nome_strada", "Strada", "route:nome_strada", "text"),
+    ("km_iniziale", "Km iniziale", "route:km_iniziale", "text"),
+    ("km_finale", "Km finale", "route:km_finale", "text"),
+    ("progressivo_sezione", "N. progressivo", "row", "int"),
+    ("file", "File DXF", "file", "text"),
+    ("indice_profilo", "Profilo", "profile_number", "int"),
+    ("progressiva_m", "Progressiva [m]", "chainage", "f2"),
+    ("coordinata_x_asse", "X asse", "map_x", "f3"),
+    ("coordinata_y_asse", "Y asse", "map_y", "f3"),
+    ("quota_z_asse", "Quota asse [m]", "map_z", "f3"),
+    ("longitudine_wgs84", "Longitudine asse (WGS84)", "longitude_wgs84", "f8"),
+    ("latitudine_wgs84", "Latitudine asse (WGS84)", "latitude_wgs84", "f8"),
+    ("crs_asse", "Sistema di riferimento", "crs_text", "text"),
+    ("azimut_asse_gradi", "Azimut asse [°]", "azimuth_deg", "f2"),
+    ("x_inizio_sezione", "X inizio sezione", "section_start_x", "f3"),
+    ("y_inizio_sezione", "Y inizio sezione", "section_start_y", "f3"),
+    ("x_fine_sezione", "X fine sezione", "section_end_x", "f3"),
+    ("y_fine_sezione", "Y fine sezione", "section_end_y", "f3"),
+    ("fonte_coordinate", "Fonte delle coordinate", "coord_source", "text"),
+    ("calcolo_corridoio_attivo", "Corridoio mezzo attivo", "vehicle_enabled", "bool"),
+    ("modalita_calcolo_altezza", "Modalità di calcolo", "calculation_mode", "text"),
+    ("bordo_bitume_sx_m", "Bordo bitume SX [m]", "road_left", "f2"),
+    ("bordo_bitume_dx_m", "Bordo bitume DX [m]", "road_right", "f2"),
+    ("larghezza_bitume_m", "Larghezza bitume [m]", "road_width", "f2"),
+    ("larghezza_corridoio_m", "Larghezza corridoio [m]", "corridor_width", "f2"),
+    ("altezza_transitabile_m", "Altezza libera critica [m]", "vehicle:0", "height"),
+    ("offset_centro_mezzo_m", "Offset centro mezzo [m]", "vehicle:1", "f2"),
+    ("x_ostacolo_critico_m", "Ascissa ostacolo critico [m]", "vehicle:2", "f2"),
+    ("quota_ostacolo_critico_m", "Quota ostacolo critico [m]", "vehicle:3", "f3"),
+    ("quota_piano_ostacolo_m", "Quota piano sotto l'ostacolo [m]", "road_z_critical", "f3"),
+    ("x_ostacolo_critico_mappa", "X ostacolo critico", "critical_map_x", "f3"),
+    ("y_ostacolo_critico_mappa", "Y ostacolo critico", "critical_map_y", "f3"),
+    ("lon_ostacolo_critico", "Longitudine ostacolo critico (WGS84)", "critical_lon", "f8"),
+    ("lat_ostacolo_critico", "Latitudine ostacolo critico (WGS84)", "critical_lat", "f8"),
+    ("rmse_piano_stradale_m", "RMSE piano stradale [m]", "rmse", "f3"),
+    ("ostacolo_persistente", "Ostacolo persistente", "persistent", "bool"),
+    ("classe_ostacolo", "Classe ostacolo", "obstacle_class", "text"),
+    ("sospetto_falso_positivo", "Sospetto falso positivo", "false_positive_suspect", "bool"),
+    ("motivo_classificazione", "Motivo della classificazione", "filter_reason", "text"),
+    ("collegato_al_piano", "Collegato al piano stradale", "ground_connected", "bool"),
+    ("larghezza_oggetto_stimata_m", "Larghezza oggetto stimata [m]", "estimated_object_width", "f2"),
+    ("stato", "Stato", "status", "text"),
+    ("larghezza_sezione_m", "Larghezza sezione [m]", "section_width", "f2"),
+    ("spessore_sezione_m", "Spessore sezione [m]", "section_thickness", "f2"),
+    ("punti_sezione", "Punti nella sezione", "section_points", "int"),
+    ("data_estrazione", "Data estrazione", "extraction_date", "text"),
+]
+HEIGHT_BAND_LABELS = {"h_crit": "< 4,00 m", "h_warn": "4,00 - 4,50 m", "h_check": "4,50 - 5,00 m",
+                      "h_ok": "5,00 - 5,50 m", "h_wide": ">= 5,50 m", "free": "libera"}
 
-    nodes: lista ordinata di dict con 'result', 'height', 'lon', 'lat', 'x', 'y',
-    'crit_lon', 'crit_lat'. I sottotratti consecutivi con lo stesso colore vengono uniti
-    in un'unica linea (file molto piu leggero rispetto alla v21)."""
-    runs = []  # (style_key, coords, first_result, last_result, hmin, hmax)
+
+def clearance_value(result, key, kind, ctx):
+    """Valore grezzo di una colonna del riepilogo per un risultato."""
+    if key.startswith("route:"):  # dati della strada della GUI, altrimenti quelli scritti nel DXF
+        return ctx.get("route", {}).get(key[6:]) or (result.get("section_route") or {}).get(key[6:], "")
+    if key == "row":
+        return ctx.get("row", np.nan)
+    if key == "profile_number":
+        index = result.get("profile_index")
+        try:
+            return int(index) + 1 if index is not None and np.isfinite(index) else ctx.get("row", np.nan)
+        except TypeError:
+            return ctx.get("row", np.nan)
+    if key.startswith("vehicle:"):
+        vehicle = result.get("vehicle")
+        if not vehicle:
+            return np.nan
+        value = vehicle[int(key[8:])]
+        return value if (key != "vehicle:0" or np.isfinite(value)) else np.nan  # LIBERA: cella vuota
+    if key == "road_z_critical":
+        vehicle = result.get("vehicle")
+        if vehicle and np.isfinite(vehicle[0]) and np.isfinite(vehicle[3]):
+            return float(vehicle[3] - vehicle[0])
+        return np.nan
+    if key == "crs_text":
+        return result.get("crs_text") or ctx.get("crs_text", "")
+    if key == "obstacle_class":
+        return result.get(key, "NON CLASSIFICATO")
+    default = {"text": "", "bool": False}.get(kind, np.nan)
+    value = result.get(key, default)
+    return default if value is None else value
+
+
+def clearance_csv_rows(results, ctx):
+    rows = []
+    for row, result in enumerate(results, start=1):
+        local = dict(ctx, row=row)
+        rows.append({column: clearance_value(result, key, kind, local) for column, _label, key, kind in CLEARANCE_COLUMNS})
+    return rows
+
+
+def _format_value(value, kind, result=None):
+    """Testo leggibile di un valore; stringa vuota se il dato non e presente."""
+    if kind == "height":
+        vehicle = (result or {}).get("vehicle")
+        if vehicle and not np.isfinite(vehicle[0]):
+            return "LIBERA"
+    if value is None:
+        return ""
+    if kind == "bool":
+        if isinstance(value, float) and np.isnan(value):
+            return ""
+        return "sì" if bool(value) else "no"
+    if kind == "text":
+        text = str(value).strip()
+        return "" if text.lower() in ("nan", "none") else text
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not np.isfinite(number):
+        return ""
+    if kind == "int":
+        return str(int(round(number)))
+    decimals = {"f2": 2, "f3": 3, "f4": 4, "f8": 8, "height": 3}.get(kind, 3)
+    return f"{number:.{decimals}f}"
+
+
+def clearance_metadata(result, ctx):
+    """Metadati presenti per una sezione: lista di (colonna, etichetta, testo) non vuoti."""
+    items = []
+    for column, label, key, kind in CLEARANCE_COLUMNS:
+        text = _format_value(clearance_value(result, key, kind, ctx), kind, result)
+        if text != "":
+            items.append((column, label, text))
+        if column == "altezza_transitabile_m":
+            vehicle = result.get("vehicle")
+            h = float(vehicle[0]) if vehicle else np.nan
+            band = HEIGHT_BAND_LABELS.get(height_class_tag(h, result.get("status", "")), "")
+            if band:
+                items.append(("fascia_altezza", "Fascia di altezza", band))
+    return items
+
+
+def _html_table(items):
+    rows = "".join(f'<tr><td style="padding:2px 8px 2px 0"><b>{escape(label)}</b></td>'
+                   f'<td style="padding:2px 0">{escape(text)}</td></tr>' for label, text in items)
+    return f'<table style="font-family:Arial,sans-serif;font-size:12px;border-collapse:collapse">{rows}</table>'
+
+
+def _extended_data(items):
+    data = "".join(f'<Data name={quoteattr(column)}><displayName>{escape(label)}</displayName>'
+                   f'<value>{escape(text)}</value></Data>' for column, label, text in items)
+    return f'<ExtendedData>{data}</ExtendedData>'
+
+
+def build_clearance_kml(nodes, title, ctx=None, document_items=None):
+    """KML del tracciato a gradiente di altezza e dei nodi critici.
+
+    nodes: lista ordinata di dict con 'result', 'row', 'height', 'lon', 'lat', 'x', 'y',
+    'crit_lon', 'crit_lat'. Ogni nodo critico riporta altezza critica, classe e tutti i
+    metadati presenti, sia in tabella (fumetto) sia come ExtendedData (attributi GIS).
+    I sottotratti consecutivi con lo stesso colore vengono uniti in un'unica linea."""
+    ctx = ctx or {}
+    runs = []  # [style_key, coords, primo risultato, ultimo risultato, hmin, hmax]
     styles = {}
     for interval in range(len(nodes) - 1):
         a, b = nodes[interval], nodes[interval + 1]
@@ -1569,14 +1954,17 @@ def build_clearance_kml(nodes, title):
                 run[1].append(p1)
                 run[3] = b['result']
                 if np.isfinite(hm):
-                    run[4] = min(run[4], hm)
-                    run[5] = max(run[5], hm)
+                    run[4], run[5] = min(run[4], hm), max(run[5], hm)
             else:
                 runs.append([key, [p0, p1], a['result'], b['result'],
                              hm if np.isfinite(hm) else np.inf, hm if np.isfinite(hm) else -np.inf])
     lines = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
              f'<name>{escape(title)}</name>']
+    if document_items:
+        lines.append(f'<description><![CDATA[{_html_table(document_items)}]]></description>')
+        lines.append(_extended_data([(f"documento_{i}", label, text) for i, (label, text)
+                                     in enumerate(document_items, start=1)]))
     for key, color in sorted(styles.items()):
         lines.append(f'<Style id="{key}"><LineStyle><color>{color}</color><width>6</width></LineStyle></Style>')
     for tag, color in (("pt_crit", "ff0000ff"), ("pt_warn", "ff0080ff"), ("pt_check", "ff00ffff"),
@@ -1590,32 +1978,38 @@ def build_clearance_kml(nodes, title):
             heights = f'{hmin:.2f} m' if abs(hmax - hmin) < 0.005 else f'da {hmin:.2f} a {hmax:.2f} m'
         else:
             heights = 'LIBERA'
-        desc = (f'<![CDATA[<b>Da:</b> {escape(str(first.get("file", "")))}<br/>'
-                f'<b>A:</b> {escape(str(last.get("file", "")))}<br/><b>Altezza interpolata:</b> {heights}<br/>'
-                f'<b>Classe iniziale:</b> {escape(str(first.get("obstacle_class", "")))}<br/>'
-                f'<b>Classe finale:</b> {escape(str(last.get("obstacle_class", "")))}]]>')
+        items = [("Da", str(first.get("file", ""))), ("A", str(last.get("file", ""))),
+                 ("Altezza interpolata", heights),
+                 ("Classe iniziale", str(first.get("obstacle_class", ""))),
+                 ("Classe finale", str(last.get("obstacle_class", "")))]
         coord_text = ' '.join(f'{lon:.9f},{lat:.9f},0' for lon, lat in coords)
         lines.extend([f'<Placemark><name>Tratto {number}</name><styleUrl>#{key}</styleUrl>',
-                      f'<description>{desc}</description>',
+                      f'<description><![CDATA[{_html_table(items)}]]></description>',
                       '<LineString><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode>',
                       f'<coordinates>{coord_text}</coordinates>', '</LineString></Placemark>'])
-    lines.append('</Folder><Folder><name>Punti critici</name>')
+    lines.append('</Folder><Folder><name>Nodi critici</name>')
     for node in nodes:
         h = node['height']
         if not np.isfinite(h):
             continue
+        result = node['result']
         tag = {"h_crit": "pt_crit", "h_warn": "pt_warn", "h_check": "pt_check",
                "h_ok": "pt_ok", "h_wide": "pt_wide"}.get(height_class_tag(h), "pt_wide")
-        result = node['result']
         lon = node['crit_lon'] if np.isfinite(node.get('crit_lon', np.nan)) else node['lon']
         lat = node['crit_lat'] if np.isfinite(node.get('crit_lat', np.nan)) else node['lat']
-        desc = (f'<![CDATA[<b>File:</b> {escape(str(result.get("file", "")))}<br/>'
-                f'<b>Altezza libera:</b> {h:.3f} m<br/>'
-                f'<b>Classe:</b> {escape(str(result.get("obstacle_class", "")))}<br/>'
-                f'<b>Stato:</b> {escape(str(result.get("status", "")))}<br/>'
-                f'<b>Motivo:</b> {escape(str(result.get("filter_reason", "")))}]]>')
-        lines.extend([f'<Placemark><name>{h:.2f} m</name><styleUrl>#{tag}</styleUrl>',
-                      f'<description>{desc}</description>',
+        items = clearance_metadata(result, dict(ctx, row=node.get('row', np.nan)))
+        summary = [f"H libera {h:.3f} m", str(result.get("obstacle_class", ""))]
+        chainage = result.get("chainage", np.nan)
+        if np.isfinite(chainage):
+            summary.insert(1, f"progr. {chainage:.2f} m")
+        header = (f'<p style="font-family:Arial,sans-serif;font-size:14px;margin:0 0 6px 0">'
+                  f'<b>Altezza libera critica: {h:.3f} m</b><br/>Classe: '
+                  f'{escape(str(result.get("obstacle_class", "")))}</p>')
+        lines.extend([f'<Placemark><name>{h:.2f} m</name>',
+                      f'<Snippet maxLines="1">{escape(" · ".join(summary))}</Snippet>',
+                      f'<styleUrl>#{tag}</styleUrl>',
+                      f'<description><![CDATA[{header}{_html_table([(l, t) for _c, l, t in items])}]]></description>',
+                      _extended_data(items),
                       f'<Point><coordinates>{lon:.9f},{lat:.9f},0</coordinates></Point></Placemark>'])
     lines.append('</Folder></Document></kml>')
     return '\n'.join(lines), len(runs)
@@ -3768,6 +4162,9 @@ class ProfileExtractorApp:
             "route_fields": self._route_fields(),
             "route_reference": self._route_reference(),
             "parallel": True,
+            "thickness": values['thickness'],
+            "crs_label": self._session_crs_text(),
+            "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
         }
         self._run_task("Estrazione profili", self._task_extract, options, indices, values['width'],
                        values['thickness'], out_dir, on_success=self._on_extract_done)
@@ -3830,10 +4227,28 @@ class ProfileExtractorApp:
             self._progress(99.0, "Completamento della scrittura…", force=True)
         report = None
         if options['generate_report'] and rows:
+            self._add_wgs84_to_rows(rows, self.point_cloud_crs or self.trajectory_crs)
             report = self._write_coordinate_report(options, rows, out_dir)
         return {'total': total, 'written': writer.written, 'empty': sum(1 for r in rows if r['punti'] == 0),
                 'out_dir': out_dir, 'elapsed': time.perf_counter() - started, 'mode': writer.mode,
                 'report': report, 'export_type': options['export_type']}
+
+    def _add_wgs84_to_rows(self, rows, crs):
+        """Longitudine/latitudine WGS84 dell'origine di ogni sezione e CRS di lavoro."""
+        label = self._crs_label(crs) if crs is not None else ""
+        lon = lat = None
+        if crs is not None and CRS is not None and Transformer is not None and rows:
+            try:
+                to_wgs84 = Transformer.from_crs(crs, CRS.from_epsg(4326), always_xy=True)
+                lon, lat = to_wgs84.transform(np.array([r['origine_x'] for r in rows], dtype=float),
+                                              np.array([r['origine_y'] for r in rows], dtype=float))
+            except Exception as exc:
+                LOGGER.warning("Conversione WGS84 del report non riuscita: %s", exc)
+                lon = lat = None
+        for k, row in enumerate(rows):
+            row['longitudine_wgs84'] = float(lon[k]) if lon is not None else np.nan
+            row['latitudine_wgs84'] = float(lat[k]) if lat is not None else np.nan
+            row['crs'] = label
 
     @staticmethod
     def _write_coordinate_report(options, rows, out_dir):
@@ -3841,7 +4256,8 @@ class ProfileExtractorApp:
         decimal = '.' if delimiter == ',' else ','  # virgola decimale e separatore coincidenti = CSV illeggibile
         route = options['route_fields']
         columns = list(route) + ['profilo', 'origine_x', 'origine_y', 'origine_z', 'punti', 'progressiva_m',
-                                 'azimut_gradi', 'inizio_x', 'inizio_y', 'fine_x', 'fine_y']
+                                 'azimut_gradi', 'inizio_x', 'inizio_y', 'fine_x', 'fine_y',
+                                 'longitudine_wgs84', 'latitudine_wgs84', 'crs']
         prefix = (options['route_reference'] + "_") if options['route_reference'] else ""
         path = os.path.join(out_dir, prefix + 'report_coordinate' + options['report_format'])
         _pd().DataFrame([{**route, **row} for row in rows], columns=columns).to_csv(
@@ -4165,17 +4581,22 @@ class ProfileExtractorApp:
         return True
 
     def _find_clearance_report(self, folder):
-        """Trova il riepilogo anche quando il nome ha il prefisso strada/km."""
-        candidates = []
+        """Trova il riepilogo (anche con prefisso strada/km) nella cartella dei DXF, in
+        ALTEZZE_LIBERE oppure in una sua sottocartella di output."""
+        def in_folder(sub):
+            found = glob.glob(os.path.join(glob.escape(sub), "*riepilogo_altezze_transitabili.csv"))
+            return sorted(found, key=os.path.getmtime, reverse=True)
         for sub in (folder, os.path.join(folder, "ALTEZZE_LIBERE")):
-            exact = os.path.join(sub, "riepilogo_altezze_transitabili.csv")
-            if os.path.isfile(exact):
-                candidates.append(exact)
-            candidates.extend(sorted(glob.glob(os.path.join(glob.escape(sub), "*_riepilogo_altezze_transitabili.csv")),
-                                     key=os.path.getmtime, reverse=True))
-            if candidates:
-                break
-        return candidates[0] if candidates else None
+            found = in_folder(sub)
+            if found:
+                return found[0]
+        try:
+            subfolders = [os.path.join(folder, d) for d in os.listdir(folder)
+                          if os.path.isdir(os.path.join(folder, d))]
+        except OSError:
+            return None
+        found = [path for sub in subfolders for path in in_folder(sub)]
+        return max(found, key=os.path.getmtime) if found else None
 
     def _find_clearance_dxf(self, filename, root=None):
         root = (root if root is not None else self.cl_input_var.get()).strip()
@@ -4192,7 +4613,7 @@ class ProfileExtractorApp:
         return None
 
     def _load_clearance_report_from_folder(self, folder):
-        """Carica il riepilogo esistente senza ricalcolare le sezioni DXF."""
+        """Carica il riepilogo esistente senza ricalcolare le sezioni DXF (formati v20-v22.1)."""
         report = self._find_clearance_report(folder)
         if report is None:
             try:
@@ -4215,40 +4636,46 @@ class ProfileExtractorApp:
                 return str(value).strip().lower() in ("true", "1", "si", "sì", "yes", "vero")
 
             def text(value, default=''):
-                return default if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
+                if value is None or (isinstance(value, float) and np.isnan(value)):
+                    return default
+                value = str(value)
+                return default if value.lower() == 'nan' else value
 
+            def number(value):
+                try:
+                    return float(value) if pd.notna(value) else np.nan
+                except Exception:
+                    return np.nan
+
+            specs = [(column, key, kind) for column, _label, key, kind in CLEARANCE_COLUMNS
+                     if column in df.columns and not key.startswith(('route:', 'vehicle:'))
+                     and key not in ('row', 'road_z_critical')]
             results = []
             for _, row in df.iterrows():
-                def number(name, default=np.nan):
-                    value = row.get(name, default)
-                    try:
-                        return float(value) if pd.notna(value) else default
-                    except Exception:
-                        return default
-                h = number('altezza_transitabile_m')
+                result = {'report_only': True}
+                for column, key, kind in specs:
+                    raw = row.get(column)
+                    if key == 'profile_number':
+                        value = number(raw)
+                        if np.isfinite(value):
+                            result['profile_index'] = int(value) - 1
+                    elif kind == 'bool':
+                        result[key] = flag(raw)
+                    elif kind == 'text':
+                        result[key] = text(raw)
+                    else:
+                        result[key] = number(raw)
+                h = number(row.get('altezza_transitabile_m'))
                 is_free = text(row.get('stato')).strip().upper().startswith('LIBERO')
-                vehicle = None if not np.isfinite(h) and not is_free else (
-                    np.inf if is_free and not np.isfinite(h) else h,
-                    number('offset_centro_mezzo_m'), number('x_ostacolo_critico_m'), number('quota_ostacolo_critico_m'))
-                results.append({
-                    'file': text(row['file']), 'road_left': number('bordo_bitume_sx_m'),
-                    'road_right': number('bordo_bitume_dx_m'), 'road_width': number('larghezza_bitume_m'),
-                    'corridor_width': number('larghezza_corridoio_m'), 'vehicle': vehicle,
-                    'vehicle_enabled': flag(row.get('calcolo_corridoio_attivo', False)),
-                    'calculation_mode': text(row.get('modalita_calcolo_altezza')),
-                    'rmse': number('rmse_piano_stradale_m'),
-                    'persistent': flag(row.get('ostacolo_persistente', False)),
-                    'obstacle_class': text(row.get('classe_ostacolo'), 'NON CLASSIFICATO'),
-                    'filter_reason': text(row.get('motivo_classificazione')),
-                    'false_positive_suspect': flag(row.get('sospetto_falso_positivo', False)),
-                    'profile_index': int(number('indice_profilo', len(results) + 1)) - 1,
-                    'map_x': number('coordinata_x_asse'), 'map_y': number('coordinata_y_asse'),
-                    'map_z': number('quota_z_asse'), 'longitude_wgs84': number('longitudine_wgs84'),
-                    'latitude_wgs84': number('latitudine_wgs84'),
-                    'critical_map_x': number('x_ostacolo_critico_mappa'),
-                    'critical_map_y': number('y_ostacolo_critico_mappa'),
-                    'critical_lon': number('lon_ostacolo_critico'), 'critical_lat': number('lat_ostacolo_critico'),
-                    'status': text(row.get('stato')), 'report_only': True})
+                result['vehicle'] = None if not np.isfinite(h) and not is_free else (
+                    np.inf if is_free and not np.isfinite(h) else h, number(row.get('offset_centro_mezzo_m')),
+                    number(row.get('x_ostacolo_critico_m')), number(row.get('quota_ostacolo_critico_m')))
+                result['file'] = text(row.get('file'))
+                result['status'] = text(row.get('stato'))
+                if not result.get('obstacle_class'):
+                    result['obstacle_class'] = 'NON CLASSIFICATO'
+                result.setdefault('profile_index', len(results))
+                results.append(result)
             self.clearance_results = results
             if len(df):
                 for column, variable in (("nome_strada", self.road_name_var), ("km_iniziale", self.km_start_var),
@@ -4459,7 +4886,8 @@ class ProfileExtractorApp:
         self.clearance_report_mode = False
         with self._cache_lock:
             self._clearance_dxf_cache.clear()
-        self._attach_clearance_report_coordinates()
+        missing = self._attach_clearance_report_coordinates()
+        self._autofill_route_from_results()
         self._refresh_clearance_status_values()
         self._reset_clearance_filters()
         saved = None
@@ -4468,12 +4896,15 @@ class ProfileExtractorApp:
         except Exception as exc:
             messagebox.showerror("Salvataggio riepilogo", f"Calcolo completato ma CSV non salvato:\n{exc}")
         errors = sum(1 for r in results if str(r.get('status', '')).upper().startswith('ERRORE'))
+        located = len(results) - missing
         text = (f"Analizzate {len(results)} sezioni in {payload['elapsed']:.1f} s ({payload['mode']})"
-                + (f"; {errors} con errori" if errors else "") + ".")
+                + (f"; {errors} con errori" if errors else "") + f"; coordinate disponibili per {located}.")
         self.cl_progress_text_var.set(text)
         self._log(text, 'warning' if errors else 'success')
         if saved:
             self._log(f"Riepilogo salvato: {saved}")
+        if missing:
+            text += "\n\n" + self._missing_coordinates_hint(missing)
         messagebox.showinfo("Altezze libere", text + (f"\n\nRiepilogo: {saved}" if saved else ""))
 
     # ------------------------------------------------------------------ visualizzazione
@@ -4601,59 +5032,119 @@ class ProfileExtractorApp:
             open_folder(out)
 
     # ------------------------------------------------------------------ coordinate, CSV e KML
-    def _profile_index_from_clearance_file(self, filename, fallback_index):
-        """Associa il DXF al profilo: numero finale del nome, altrimenti l'ordine."""
-        stem = os.path.splitext(os.path.basename(filename))[0]
-        match = re.search(r"(\d+)(?!.*\d)", stem)
-        if match:
-            candidate = int(match.group(1)) - 1
-            if 0 <= candidate < len(self.profiles):
-                return candidate
-        return fallback_index if 0 <= fallback_index < len(self.profiles) else None
+    def _session_crs_text(self):
+        crs = self.point_cloud_crs or self.trajectory_crs or self.clearance_report_crs
+        return self._crs_label(crs) if crs is not None else ""
 
     def _clearance_source_crs(self):
+        """CRS delle coordinate delle sezioni: dai metadati o dal riepilogo, altrimenti della sessione."""
+        if CRS is not None:
+            for result in self.clearance_results:
+                if result.get('crs_text'):
+                    try:
+                        return CRS.from_user_input(result['crs_text'])
+                    except Exception:
+                        continue
         return self.trajectory_crs or self.point_cloud_crs or self.clearance_report_crs
 
-    def _attach_clearance_report_coordinates(self):
-        """Associa coordinate dell'asse, del punto critico e WGS84. Le coordinate lette da un
-        riepilogo non vengono sovrascritte da profili in memoria."""
-        source_crs = self._clearance_source_crs()
-        to_wgs84 = None
-        if source_crs is not None and CRS is not None and Transformer is not None:
+    def _wgs84_transformer(self, crs_text, cache):
+        if crs_text in cache:
+            return cache[crs_text]
+        transformer = None
+        if CRS is not None and Transformer is not None:
             try:
-                to_wgs84 = Transformer.from_crs(source_crs, CRS.from_epsg(4326), always_xy=True)
-            except Exception:
-                to_wgs84 = None
+                crs = CRS.from_user_input(crs_text) if crs_text else \
+                    (self.trajectory_crs or self.point_cloud_crs or self.clearance_report_crs)
+                if crs is not None:
+                    transformer = Transformer.from_crs(crs, CRS.from_epsg(4326), always_xy=True)
+            except Exception as exc:
+                LOGGER.warning("CRS %s non utilizzabile per WGS84: %s", crs_text, exc)
+        cache[crs_text] = transformer
+        return transformer
+
+    def _attach_clearance_report_coordinates(self):
+        """Coordinate di ogni sezione e del suo punto critico, in ordine di affidabilità:
+        1) metadati scritti nel DXF all'estrazione (v22.1 e successive);
+        2) report coordinate dell'estrazione nella cartella dei DXF (anche quelli v20-v21);
+        3) sezioni calcolate in questa sessione con lo stesso numero di profilo.
+        Le coordinate di un riepilogo ricaricato non vengono sovrascritte.
+        Restituisce il numero di sezioni rimaste senza coordinate."""
+        folder = self.cl_input_var.get().strip()
+        report_geoms = {}
+        if folder and os.path.isdir(folder):
+            try:
+                report_geoms, _path = read_coordinate_report(folder)
+            except Exception as exc:
+                LOGGER.warning("Report coordinate non leggibile: %s", exc)
+        session_crs = self._session_crs_text()
+        use_order = len(self.profiles) == len(self.clearance_results)
+        cache, missing = {}, 0
         for i, result in enumerate(self.clearance_results):
             vehicle = result.get('vehicle')
-            cx = float(vehicle[2]) if vehicle and np.isfinite(vehicle[2]) else np.nan
-            result['critical_transverse_x'] = cx
-            has_report_xy = (result.get('report_only') and np.isfinite(result.get('map_x', np.nan))
-                             and np.isfinite(result.get('map_y', np.nan)))
+            result['critical_transverse_x'] = float(vehicle[2]) if vehicle and np.isfinite(vehicle[2]) else np.nan
+            has_report_xy = bool(result.get('report_only') and np.isfinite(result.get('map_x', np.nan))
+                                 and np.isfinite(result.get('map_y', np.nan)))
             if not has_report_xy:
-                idx = self._profile_index_from_clearance_file(result.get("file", ""), i)
-                if idx is not None and idx < len(self.profiles):
-                    profile = self.profiles[idx]
-                    origin = np.asarray(profile['origin'], dtype=float)
-                    result['profile_index'] = idx
-                    result['map_x'], result['map_y'] = float(origin[0]), float(origin[1])
-                    result['map_z'] = float(origin[2]) if len(origin) > 2 else np.nan
-                    result['chainage'] = profile.get('chainage', np.nan)
-                    if np.isfinite(cx):
-                        normal = np.asarray(profile['normal_2d'], dtype=float)
-                        result['critical_map_x'] = float(origin[0] + normal[0] * cx)
-                        result['critical_map_y'] = float(origin[1] + normal[1] * cx)
+                number = profile_number_from_filename(result.get('file', ''))
+                meta = result.get('section_meta')
+                if meta is None and result.get('report_only'):
+                    path = self._find_clearance_dxf(result.get('file', ''), folder)
+                    meta = read_section_metadata(path) if path else {}
+                    result['section_meta'] = meta
+                geom = section_geometry_from_metadata(meta)
+                if geom is None and number is not None:
+                    geom = report_geoms.get(number)
+                if geom is None and self.profiles:
+                    if number is not None and 1 <= number <= len(self.profiles):
+                        index = number - 1
+                    else:
+                        index = i if use_order else None
+                    if index is not None:
+                        geom = section_geometry_from_profile(self.profiles[index], index + 1, session_crs)
+                if geom is not None:
+                    apply_section_geometry(result, geom)
+                elif number is not None:
+                    result['profile_index'] = number - 1
+            if not (np.isfinite(result.get('map_x', np.nan)) and np.isfinite(result.get('map_y', np.nan))):
+                missing += 1
+                continue
+            to_wgs84 = self._wgs84_transformer(result.get('crs_text') or session_crs, cache)
             if to_wgs84 is None:
                 continue
             has_wgs = (np.isfinite(result.get('longitude_wgs84', np.nan)) and
                        np.isfinite(result.get('latitude_wgs84', np.nan)))
-            if not (has_report_xy and has_wgs) and np.isfinite(result.get('map_x', np.nan)) \
-                    and np.isfinite(result.get('map_y', np.nan)):
+            if not (has_report_xy and has_wgs):
                 lon, lat = to_wgs84.transform(result['map_x'], result['map_y'])
                 result['longitude_wgs84'], result['latitude_wgs84'] = float(lon), float(lat)
-            if np.isfinite(result.get('critical_map_x', np.nan)) and not np.isfinite(result.get('critical_lon', np.nan)):
+            if np.isfinite(result.get('critical_map_x', np.nan)) and \
+                    (not has_report_xy or not np.isfinite(result.get('critical_lon', np.nan))):
                 lon, lat = to_wgs84.transform(result['critical_map_x'], result['critical_map_y'])
                 result['critical_lon'], result['critical_lat'] = float(lon), float(lat)
+        return missing
+
+    def _effective_route_fields(self):
+        """Dati della strada della GUI; i campi vuoti vengono presi dai metadati delle sezioni."""
+        route = self._route_fields()
+        for result in self.clearance_results:
+            section_route = result.get('section_route') or {}
+            for key in route:
+                if not route[key] and section_route.get(key):
+                    route[key] = str(section_route[key])
+            if all(route.values()):
+                break
+        return route
+
+    def _autofill_route_from_results(self):
+        route = self._effective_route_fields()
+        for key, variable in (("nome_strada", self.road_name_var), ("km_iniziale", self.km_start_var),
+                              ("km_finale", self.km_end_var)):
+            if not variable.get().strip() and route.get(key):
+                variable.set(route[key])
+
+    def _missing_coordinates_hint(self, missing):
+        return (f"{missing} sezioni senza coordinate. Le coordinate vengono lette dai metadati dei DXF "
+                "estratti con la v22.1, dal file report_coordinate presente nella cartella dei DXF oppure "
+                "dalle sezioni calcolate in questa sessione.")
 
     def _export_clearance_csv(self, silent=False):
         if not self.clearance_results:
@@ -4662,85 +5153,56 @@ class ProfileExtractorApp:
             return None
         out = self.cl_output_var.get().strip() or os.path.join(self.cl_input_var.get(), "ALTEZZE_LIBERE")
         os.makedirs(out, exist_ok=True)
-        self._attach_clearance_report_coordinates()
-        route_fields = self._route_fields()
-        source_crs = self._clearance_source_crs()
-        crs_text = self._crs_label(source_crs) if source_crs is not None else ""
-        rows = []
-        for i, r in enumerate(self.clearance_results, start=1):
-            v = r.get("vehicle")
-            h = v[0] if v and np.isfinite(v[0]) else np.nan
-            rows.append({**route_fields, "progressivo_sezione": i, "file": r["file"],
-                         "indice_profilo": r.get("profile_index", i - 1) + 1,
-                         "coordinata_x_asse": r.get("map_x", np.nan), "coordinata_y_asse": r.get("map_y", np.nan),
-                         "quota_z_asse": r.get("map_z", np.nan), "longitudine_wgs84": r.get("longitude_wgs84", np.nan),
-                         "latitudine_wgs84": r.get("latitude_wgs84", np.nan), "crs_asse": crs_text,
-                         "calcolo_corridoio_attivo": r.get("vehicle_enabled", False),
-                         "modalita_calcolo_altezza": r.get("calculation_mode", ""),
-                         "bordo_bitume_sx_m": r.get("road_left", np.nan), "bordo_bitume_dx_m": r.get("road_right", np.nan),
-                         "larghezza_bitume_m": r.get("road_width", np.nan),
-                         "larghezza_corridoio_m": r.get("corridor_width", np.nan), "altezza_transitabile_m": h,
-                         "offset_centro_mezzo_m": v[1] if v else np.nan, "x_ostacolo_critico_m": v[2] if v else np.nan,
-                         "quota_ostacolo_critico_m": v[3] if v else np.nan,
-                         "rmse_piano_stradale_m": r.get("rmse", np.nan),
-                         "ostacolo_persistente": r.get("persistent", False),
-                         "classe_ostacolo": r.get("obstacle_class", "NON CLASSIFICATO"),
-                         "sospetto_falso_positivo": r.get("false_positive_suspect", False),
-                         "motivo_classificazione": r.get("filter_reason", ""),
-                         "collegato_al_piano": r.get("ground_connected", False),
-                         "larghezza_oggetto_stimata_m": r.get("estimated_object_width", np.nan),
-                         "stato": r["status"],
-                         "progressiva_m": r.get("chainage", np.nan),
-                         "x_ostacolo_critico_mappa": r.get("critical_map_x", np.nan),
-                         "y_ostacolo_critico_mappa": r.get("critical_map_y", np.nan),
-                         "lon_ostacolo_critico": r.get("critical_lon", np.nan),
-                         "lat_ostacolo_critico": r.get("critical_lat", np.nan)})
+        missing = self._attach_clearance_report_coordinates()
+        ctx = {'route': self._effective_route_fields(), 'crs_text': self._session_crs_text()}
+        rows = clearance_csv_rows(self.clearance_results, ctx)
         prefix = (self._route_reference() + "_") if self._route_reference() else ""
         path = os.path.join(out, prefix + "riepilogo_altezze_transitabili.csv")
-        _pd().DataFrame(rows).to_csv(path, index=False, sep=";", decimal=",")
+        _pd().DataFrame(rows, columns=[c[0] for c in CLEARANCE_COLUMNS]).to_csv(
+            path, index=False, sep=";", decimal=",")
+        if missing:
+            self._log(self._missing_coordinates_hint(missing), 'warning')
         if not silent:
             self._log(f"Riepilogo salvato in {path}.", 'success')
-            messagebox.showinfo("Esportato", "Riepilogo salvato in:\n" + path)
+            messagebox.showinfo("Esportato", "Riepilogo salvato in:\n" + path +
+                                (f"\n\nAttenzione: {self._missing_coordinates_hint(missing)}" if missing else ""))
         return path
 
     def _export_clearance_kml(self):
-        """KML: tracciato a gradiente di altezza (tratti uniti) e punti critici."""
+        """KML: tracciato a gradiente di altezza e nodi critici con altezza, classe e metadati."""
         if not self.clearance_results:
             messagebox.showwarning("KML", "Nessun risultato disponibile.")
             return
         if CRS is None or Transformer is None:
             messagebox.showerror("KML", "Per esportare il KML installare pyproj: pip install pyproj")
             return
-        self._attach_clearance_report_coordinates()
-        source_crs = self._clearance_source_crs()
-        transformer = None
-        if source_crs is not None:
-            try:
-                transformer = Transformer.from_crs(source_crs, CRS.from_epsg(4326), always_xy=True)
-            except Exception:
-                transformer = None
-        nodes, missing = [], []
+        missing = self._attach_clearance_report_coordinates()
+        nodes, skipped = [], []
         for order, result in enumerate(self.clearance_results):
             lon, lat = result.get('longitude_wgs84', np.nan), result.get('latitude_wgs84', np.nan)
-            x, y = result.get('map_x', np.nan), result.get('map_y', np.nan)
-            if not (np.isfinite(lon) and np.isfinite(lat)) and transformer is not None \
-                    and np.isfinite(x) and np.isfinite(y):
-                lon, lat = transformer.transform(float(x), float(y))
             if not (np.isfinite(lon) and np.isfinite(lat) and -180 <= lon <= 180 and -90 <= lat <= 90):
-                missing.append(result.get('file', f'risultato_{order + 1}'))
+                skipped.append(result.get('file', f'risultato_{order + 1}'))
                 continue
             vehicle = result.get('vehicle')
             height = float(vehicle[0]) if vehicle and np.isfinite(vehicle[0]) else np.inf
-            idx = result.get('profile_index', order)
-            nodes.append({'order': int(idx) if idx is not None and np.isfinite(idx) else order, 'result': result,
-                          'height': height, 'lon': float(lon), 'lat': float(lat), 'x': x, 'y': y,
-                          'crit_lon': result.get('critical_lon', np.nan), 'crit_lat': result.get('critical_lat', np.nan)})
+            index = result.get('profile_index')
+            try:
+                key = int(index) if index is not None and np.isfinite(index) else order
+            except TypeError:
+                key = order
+            nodes.append({'order': key, 'row': order + 1, 'result': result, 'height': height,
+                          'lon': float(lon), 'lat': float(lat), 'x': result.get('map_x', np.nan),
+                          'y': result.get('map_y', np.nan), 'crit_lon': result.get('critical_lon', np.nan),
+                          'crit_lat': result.get('critical_lat', np.nan)})
         nodes.sort(key=lambda node: node['order'])
+        source_crs = self._clearance_source_crs()
         if len(nodes) < 2:
-            messagebox.showerror("KML", "Coordinate valide insufficienti: servono almeno 2 sezioni.\n"
+            messagebox.showerror("KML", "Coordinate valide insufficienti: servono almeno 2 sezioni georiferite.\n"
                                  f"CRS sorgente: {self._crs_label(source_crs)}\n"
-                                 f"Righe senza coordinate valide: {len(missing)}\n" + "\n".join(missing[:10]))
+                                 f"Sezioni senza coordinate: {len(skipped)}\n\n"
+                                 + self._missing_coordinates_hint(max(missing, len(skipped))))
             return
+        route = self._effective_route_fields()
         reference = self._route_reference()
         path = filedialog.asksaveasfilename(
             initialdir=self.cl_output_var.get().strip() or self.cl_input_var.get().strip() or None,
@@ -4748,7 +5210,21 @@ class ProfileExtractorApp:
             filetypes=[("KML", "*.kml")])
         if not path:
             return
-        xml, runs = build_clearance_kml(nodes, (reference or "Altezze libere") + " - altezze libere")
+        critical = [node for node in nodes if np.isfinite(node['height'])]
+        lowest = min(critical, key=lambda node: node['height']) if critical else None
+        crs_text = next((r.get('crs_text') for r in self.clearance_results if r.get('crs_text')), "") or \
+            self._crs_label(source_crs)
+        document_items = [(label, text) for label, text in (
+            ("Strada", route.get('nome_strada', '')), ("Km iniziale", route.get('km_iniziale', '')),
+            ("Km finale", route.get('km_finale', '')), ("Sistema di riferimento", crs_text),
+            ("Sezioni georiferite", str(len(nodes))), ("Nodi critici", str(len(critical))),
+            ("Altezza libera minima", f"{lowest['height']:.3f} m ({lowest['result'].get('file', '')})"
+             if lowest else "nessun ostacolo"),
+            ("Generato il", time.strftime('%d/%m/%Y %H:%M')), ("Software", f"{APP_NAME} v{APP_VERSION}"))
+            if text]
+        title = (route.get('nome_strada') or reference or "Altezze libere") + " - altezze libere"
+        xml, runs = build_clearance_kml(nodes, title, {'route': route, 'crs_text': self._session_crs_text()},
+                                        document_items)
         try:
             ET.fromstring(xml)
         except ET.ParseError as exc:
@@ -4756,11 +5232,11 @@ class ProfileExtractorApp:
             return
         with open(path, 'w', encoding='utf-8', newline='\n') as stream:
             stream.write(xml)
-        critical = sum(1 for n in nodes if np.isfinite(n['height']))
-        self._log(f"KML salvato: {len(nodes)} sezioni, {runs} tratti, {critical} punti critici ({path}).", 'success')
-        messagebox.showinfo("KML esportato", f"Sezioni georiferite: {len(nodes)}\nEscluse: {len(missing)}\n"
-                            f"Tratti di tracciato: {runs}\nPunti critici: {critical}\n"
-                            f"CRS sorgente: {self._crs_label(source_crs)}\nFile: {path}")
+        self._log(f"KML salvato: {len(nodes)} sezioni, {runs} tratti, {len(critical)} nodi critici con "
+                  f"altezza, classe e metadati ({path}).", 'success')
+        messagebox.showinfo("KML esportato", f"Sezioni georiferite: {len(nodes)}\nEscluse: {len(skipped)}\n"
+                            f"Tratti di tracciato: {runs}\nNodi critici: {len(critical)}\n"
+                            f"CRS sorgente: {crs_text}\nFile: {path}")
 
     # ------------------------------------------------------------------ chiusura
     def _on_closing(self):
